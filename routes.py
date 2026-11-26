@@ -1,4 +1,6 @@
 import datetime
+import hmac
+import hashlib
 import os
 from functools import wraps
 from flask import render_template, request, jsonify, send_file, json
@@ -11,13 +13,41 @@ import AI_API
 from AI_API import generate_adaptive_exam, update_relevance_map
 from models import Course, Users
 
-EXAM_SESSIONS = {} 
+EXAM_SESSIONS = {}
 
-SECRET_KEY = "your_super_secret_key" 
+SECRET_KEY = "your_super_secret_key"
 IMAGE_STORAGE_DIR = "IMAGE_STORAGE_DIR"
 UPLOAD_DIR = 'user_data_cache'
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(IMAGE_STORAGE_DIR, exist_ok=True)
+
+# =============================================================================
+# PADDLE CONFIGURATION
+# =============================================================================
+# Set these as environment variables on your server. Defaults here are
+# placeholders only — replace them via env vars before going live.
+#
+#   PADDLE_WEBHOOK_SECRET   - copied from Paddle Dashboard → Notifications
+#   PADDLE_CREDITS_PRICE_ID - the Price ID (pri_…) for the credits pack
+#   PADDLE_PRO_PRICE_ID     - the Price ID (pri_…) for the Pro upgrade
+#   PADDLE_CREDITS_PER_PACK - how many credits a single pack purchase grants
+#
+# IMPORTANT: In Paddle Dashboard → Notifications, create a destination
+# pointing at:    https://<your-backend>/api/webhooks/paddle
+# and enable the `transaction.completed` event. Copy the webhook secret
+# key into PADDLE_WEBHOOK_SECRET.
+# =============================================================================
+PADDLE_WEBHOOK_SECRET = os.environ.get(
+    'PADDLE_WEBHOOK_SECRET', 'pdl_ntfset_REPLACE_ME'
+)
+PADDLE_CREDITS_PRICE_ID = os.environ.get(
+    'PADDLE_CREDITS_PRICE_ID', 'pri_REPLACE_CREDITS'
+)
+PADDLE_PRO_PRICE_ID = os.environ.get(
+    'PADDLE_PRO_PRICE_ID', 'pri_REPLACE_PRO'
+)
+PADDLE_CREDITS_PER_PACK = int(os.environ.get('PADDLE_CREDITS_PER_PACK', 50))
+
 
 def token_required(f):
     @wraps(f)
@@ -32,6 +62,42 @@ def token_required(f):
             return jsonify({"message": "Token is invalid"}), 401
         return f(current_user_id, *args, **kwargs)
     return decorated
+
+
+def _verify_paddle_signature(raw_body_bytes, signature_header, secret):
+    """Verify a Paddle webhook signature.
+
+    The `Paddle-Signature` header looks like:
+        ts=1705501410;h1=abcdef123...
+    and the signed payload is `{ts}:{raw_body}`. We HMAC-SHA256 that with
+    the webhook secret and compare it to `h1`. The raw bytes of the body
+    must be used (not a re-serialised version) or the comparison will fail.
+
+    Returns True only if the signature is valid.
+    """
+    if not signature_header or not secret:
+        return False
+
+    try:
+        parts = dict(
+            piece.split('=', 1) for piece in signature_header.split(';')
+        )
+        ts = parts.get('ts')
+        h1 = parts.get('h1')
+        if not ts or not h1:
+            return False
+
+        signed_payload = f"{ts}:".encode('utf-8') + raw_body_bytes
+        expected = hmac.new(
+            secret.encode('utf-8'),
+            signed_payload,
+            hashlib.sha256,
+        ).hexdigest()
+
+        return hmac.compare_digest(expected, h1)
+    except Exception:
+        return False
+
 
 def register_routes(app, db):
     @app.route('/people', methods=['GET', 'POST'])
@@ -113,7 +179,7 @@ def register_routes(app, db):
         return jsonify({"status": "error", "message": "Invalid credentials"}), 401
 
     @app.route('/logout/<uid>')
-    @token_required     
+    @token_required
     def logout(uid):
         logout_user()
         return jsonify({"status": "success", "message": "Logged out successfully"}), 200
@@ -147,8 +213,9 @@ def register_routes(app, db):
             return jsonify({
                                 "status": "failed",
                                 "message": "enter your username",
-                                
+
                             })
+
     @app.route('/get_question', methods=['POST'])
     @token_required
     def get_question(user_id):
@@ -202,50 +269,50 @@ def register_routes(app, db):
     def generate_exam(user_id):
         data = request.get_json(force=True)
         course_name = data.get('course')
-        
+
         if not course_name:
             return jsonify({"status": "error", "message": "Course name is required"}), 400
 
         try:
             questions_data = generate_adaptive_exam(course_name, upload_dir=UPLOAD_DIR)
-            EXAM_SESSIONS[user_id] = questions_data 
-            
+            EXAM_SESSIONS[user_id] = questions_data
+
             return jsonify({
                 "status": "success",
                 "questions": questions_data
             })
-            
+
         except FileNotFoundError as e:
             return jsonify({"status": "error", "message": str(e)}), 404
         except ValueError as e:
             return jsonify({"status": "error", "message": str(e)}), 500
         except Exception as e:
             return jsonify({"status": "error", "message": f"An unexpected error occurred: {str(e)}"}), 500
-        
-   
+
+
     @app.route('/submit_exam', methods=['POST'])
     @token_required
     def submit_exam(user_id):
         data = request.get_json(force=True)
-        user_answers = data.get('answers') 
-        
+        user_answers = data.get('answers')
+
         original_exam = EXAM_SESSIONS.get(user_id)
         if not original_exam:
             return jsonify({"message": "No active exam session found"}), 400
-        
+
         graded_batch = AI_API.grade_exam_batch(original_exam, user_answers)
         results_map = {item['index']: item for item in graded_batch}
-        
+
         graded_items = []
         total_score = 0
-        
+
         for i, question_data in enumerate(original_exam):
             ans = user_answers.get(str(i), "")
             result = results_map.get(i, {"score": 0, "feedback": "Grading missed for this item."})
-            
+
             score = result.get('score', 0)
             feedback = result.get('feedback', 'No feedback provided.')
-            
+
             graded_items.append({
                 "question": question_data['question'],
                 "userAnswer": ans,
@@ -254,9 +321,9 @@ def register_routes(app, db):
                 "feedback": feedback
             })
             total_score += score
-        
+
         EXAM_SESSIONS.pop(user_id, None)
-        
+
         return jsonify({
             "score": total_score,
             "total": len(original_exam) * 10,
@@ -268,16 +335,16 @@ def register_routes(app, db):
     @token_required
     def clarify_item(user_id):
         data = request.get_json(force=True)
-        
+
         question = data.get('question', '')
         user_answer = data.get('userAnswer', '')
         correct_answer = data.get('correctAnswer', '')
         feedback = data.get('feedback', '')
         user_query = data.get('query', '')
-        
+
         if not user_query:
             return jsonify({"status": "error", "message": "Query cannot be empty"}), 400
-            
+
         explanation = AI_API.clarify_exam_item(
             question=question,
             user_answer=user_answer,
@@ -285,7 +352,7 @@ def register_routes(app, db):
             feedback=feedback,
             user_query=user_query
         )
-        
+
         return jsonify({"status": "success", "answer": explanation}), 200
 
 
@@ -297,18 +364,18 @@ def register_routes(app, db):
             return jsonify({"error": "Course name is required."}), 400
 
         relevance_file = os.path.join(UPLOAD_DIR, f"{course_name}_relevance.json")
-        
+
         if not os.path.exists(relevance_file):
             return jsonify({}), 200
-            
+
         try:
             with open(relevance_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            
+
             # Extract topic_relevance if nested, otherwise return data directly
             if isinstance(data, dict) and "topic_relevance" in data:
                 return jsonify(data["topic_relevance"]), 200
-                
+
             return jsonify(data), 200
         except Exception as e:
             return jsonify({"error": str(e)}), 500
@@ -317,10 +384,10 @@ def register_routes(app, db):
     @token_required
     def upload_past_questions(user_id):
         course_name = request.form.get('course')
-        
+
         if 'file' not in request.files:
             return jsonify({"status": "error", "message": "No file part"}), 400
-            
+
         file = request.files['file']
         if file.filename == '':
             return jsonify({"status": "error", "message": "No selected file"}), 400
@@ -329,7 +396,7 @@ def register_routes(app, db):
             try:
                 data_list = AI_API.process_pdf_and_save_images(file, course_name)
                 past_questions_text = ""
-                
+
                 for item in data_list:
                     if item['type'] == 'text':
                         past_questions_text += item['content'] + "\n"
@@ -337,31 +404,32 @@ def register_routes(app, db):
                         ocr_text = AI_API.extract_text_from_image(item['content'])
                         if ocr_text:
                             past_questions_text += f"\n[Extracted from image/diagram]: {ocr_text}\n"
-                
+
                 if not past_questions_text.strip():
                     return jsonify({"status": "error", "message": "No readable text or images found in the document."}), 400
-                
+
                 relevance_map = AI_API.update_relevance_map(
-                    course_name=course_name, 
-                    past_questions_text=past_questions_text, 
+                    course_name=course_name,
+                    past_questions_text=past_questions_text,
                     upload_dir=UPLOAD_DIR
                 )
-                
+
                 # Extract topic_relevance if nested
                 if isinstance(relevance_map, dict) and "topic_relevance" in relevance_map:
                     return jsonify(relevance_map["topic_relevance"]), 200
-                    
+
                 return jsonify(relevance_map), 200
-                
+
             except FileNotFoundError as e:
                 return jsonify({"status": "error", "message": str(e)}), 404
             except Exception as e:
                 return jsonify({"status": "error", "message": f"Processing failed: {str(e)}"}), 500
+
     @app.route('/study', methods=['POST'])
     @token_required
     def study(user_id):
         data = request.get_json(force=True)
-        course = data.get('course') 
+        course = data.get('course')
         topic_value = data.get('topic')
         Courses = Course.query.filter(Course.name == course, Course.user_id == user_id).first()
         is_mathematical = Courses.is_mathematical if course else False
@@ -375,7 +443,7 @@ def register_routes(app, db):
         vick = pandas.read_csv(file)
         merged = vick.merge(result, on='module_id')
         chunks = merged['content'].tolist()
-        
+
         if is_mathematical:
             v = AI_API.study(topic_value, chunks)
         else:
@@ -392,16 +460,16 @@ def register_routes(app, db):
     def delete_course(user_id):
         data = request.get_json(force=True)
         course_name = data.get('course')
-        
+
         if not course_name:
             return jsonify({"status": "error", "message": "Course name is required"}), 400
-            
+
         # 1. Delete course from the database
         course = Course.query.filter_by(name=course_name, user_id=user_id).first()
         if course:
             db.session.delete(course)
             db.session.commit()
-            
+
         # 2. Delete generated files in UPLOAD_DIR (.pkl, .csv, and _relevance.json)
         files_to_delete = [
             f"{course_name}.pkl",
@@ -416,7 +484,7 @@ def register_routes(app, db):
                     os.remove(file_path)
                 except Exception as e:
                     print(f"Error removing {file_path}: {e}")
-                    
+
         # 3. Delete course images in IMAGE_STORAGE_DIR
         if os.path.exists(IMAGE_STORAGE_DIR):
             for img_file in os.listdir(IMAGE_STORAGE_DIR):
@@ -426,12 +494,12 @@ def register_routes(app, db):
                         os.remove(img_path)
                     except Exception as e:
                         print(f"Error removing image {img_path}: {e}")
-                        
+
         # 4. Clear active exam session if one exists for this user
         EXAM_SESSIONS.pop(user_id, None)
-        
+
         return jsonify({
-            "status": "success", 
+            "status": "success",
             "message": f"Course '{course_name}' and all associated files deleted successfully."
         }), 200
 
@@ -494,7 +562,7 @@ def register_routes(app, db):
         # 4. CRITICAL: Delete cached topic CSVs so the AI regenerates topics with the new material included
         topics_csv = os.path.join(UPLOAD_DIR, f"{course}topics.csv")
         topic_csv = os.path.join(UPLOAD_DIR, f"{course}topic.csv")
-        
+
         for csv_path in [topics_csv, topic_csv]:
             if os.path.exists(csv_path):
                 try:
@@ -503,36 +571,35 @@ def register_routes(app, db):
                     print(f"Note: Could not remove old cache {csv_path}: {e}")
 
         return jsonify({
-            "success": True, 
+            "success": True,
             "message": f"Successfully added new material to '{course}'. Topics will be updated on next load."
         }), 200
 
-  
 
     @app.route('/define_document_text', methods=['POST'])
-    @token_required 
+    @token_required
     def define_document_text(user_id):
         data = request.get_json(force=True)
         highlighted_text = data.get('text')
-        
+
         if not highlighted_text:
             return jsonify({
-                "status": "error", 
+                "status": "error",
                 "explanation": "No text was selected."
             }), 400
-            
+
         try:
             # Calls the dedicated AI function for defining text
             answer = AI_API.get_semantic_definition(highlighted_text)
-            
+
             return jsonify({
-                "status": "success", 
+                "status": "success",
                 "explanation": answer
             }), 200
-            
+
         except Exception as e:
             return jsonify({
-                "status": "error", 
+                "status": "error",
                 "explanation": f"Failed to get definition: {str(e)}"
             }), 500
 
@@ -541,36 +608,198 @@ def register_routes(app, db):
     @token_required
     def ask_document_question(user_id):
         data = request.get_json(force=True)
-        
+
         highlighted_text = data.get('text')
         pdf_name = data.get('pdf_name', 'Unknown Document')
-        question = data.get('question') 
+        question = data.get('question')
         history = data.get('history', [])
-        
+
         # Ensure both the context text and the user's question are provided
         if not highlighted_text or not question:
             return jsonify({
-                "status": "error", 
+                "status": "error",
                 "answer": "Both selected text and a question are required."
             }), 400
-            
+
         try:
             # Calls the dedicated AI function for answering specific questions
             answer = AI_API.answer_document_question(
-                highlighted_text=highlighted_text, 
-                question=question, 
+                highlighted_text=highlighted_text,
+                question=question,
                 pdf_name=pdf_name,
                 history=history
             )
-            
+
             # The frontend expects 'answer' for the chat UI
             return jsonify({
-                "status": "success", 
+                "status": "success",
                 "answer": answer
             }), 200
-            
+
         except Exception as e:
             return jsonify({
-                "status": "error", 
+                "status": "error",
                 "answer": f"Failed to process document query: {str(e)}"
             }), 500
+
+    # =========================================================================
+    # USER INFO
+    # =========================================================================
+    # Small endpoint the Flutter Store page calls after a Paddle checkout
+    # completes (via UserProvider.refreshFromBackend) so the client can pick
+    # up the updated credits / Pro status that the webhook below just wrote.
+    #
+    # NOTE: This assumes the Users model has `credits` (int) and `is_pro`
+    # (bool) fields. If they don't exist yet, add them to models.py:
+    #
+    #     credits = db.Column(db.Integer, default=0, nullable=False)
+    #     is_pro  = db.Column(db.Boolean, default=False, nullable=False)
+    #
+    # and then run a migration or re-create the table.
+    # =========================================================================
+    @app.route('/api/user', methods=['GET'])
+    @token_required
+    def get_user_info(user_id):
+        user = Users.query.get(user_id)
+        if not user:
+            return jsonify({"status": "error", "message": "User not found"}), 404
+
+        return jsonify({
+            "status": "success",
+            "id": user.id,
+            "username": user.username,
+            "credits": getattr(user, 'credits', 0) or 0,
+            "is_pro": bool(getattr(user, 'is_pro', False)),
+        }), 200
+
+    # =========================================================================
+    # PADDLE WEBHOOK
+    # =========================================================================
+    # Paddle sends a POST here whenever a transaction event occurs. We only
+    # care about `transaction.completed` — that's the moment payment is
+    # confirmed and credits / Pro should be granted.
+    #
+    # Security:
+    #   • Every request is verified against the Paddle-Signature header using
+    #     the shared webhook secret (HMAC-SHA256 over "{ts}:{raw_body}").
+    #   • Unverified requests are rejected with 401.
+    #   • Idempotency is tracked on the user record using a comma-separated
+    #     list of already-processed transaction IDs, so replaying a webhook
+    #     cannot double-grant credits. (A dedicated `paddle_transactions`
+    #     table would be cleaner at scale — this approach works fine for
+    #     small user counts.)
+    #
+    # The user is identified via `custom_data.user_id` on the Paddle
+    # transaction. Your Flutter app must therefore pass the user's ID into
+    # the checkout URL, e.g.:
+    #
+    #     Uri.parse(_paddleCheckoutBaseUrl).replace(queryParameters: {
+    #       'price_id': priceId,
+    #       'custom_data[user_id]': userId.toString(),
+    #     });
+    #
+    # Without that, the webhook has no way to know which account to credit.
+    # =========================================================================
+    @app.route('/api/webhooks/paddle', methods=['POST'])
+    def paddle_webhook():
+        # Read raw bytes before any Flask parsing touches the body — the
+        # signature is computed over the exact bytes Paddle sent.
+        raw_body_bytes = request.get_data()
+        signature_header = request.headers.get('Paddle-Signature', '')
+
+        if not _verify_paddle_signature(
+            raw_body_bytes, signature_header, PADDLE_WEBHOOK_SECRET
+        ):
+            return jsonify({"status": "error", "message": "Invalid signature"}), 401
+
+        try:
+            event = json.loads(raw_body_bytes.decode('utf-8'))
+        except Exception:
+            return jsonify({"status": "error", "message": "Invalid JSON"}), 400
+
+        event_type = event.get('event_type')
+
+        # Acknowledge events we don't handle so Paddle doesn't retry.
+        if event_type != 'transaction.completed':
+            return jsonify({"status": "ok", "ignored": event_type}), 200
+
+        data = event.get('data', {}) or {}
+        transaction_id = data.get('id')
+        custom_data = data.get('custom_data') or {}
+        raw_user_id = custom_data.get('user_id')
+
+        if not transaction_id or not raw_user_id:
+            # Without a user id we can't fulfil — acknowledge so Paddle stops
+            # retrying, but log loudly so we can investigate manually.
+            app.logger.warning(
+                "Paddle webhook missing transaction_id or user_id: %s",
+                event,
+            )
+            return jsonify({"status": "ok", "message": "Not fulfilled"}), 200
+
+        try:
+            user_id_int = int(raw_user_id)
+        except (TypeError, ValueError):
+            app.logger.warning(
+                "Paddle webhook: invalid user_id %r", raw_user_id
+            )
+            return jsonify({"status": "ok", "message": "Invalid user id"}), 200
+
+        user = Users.query.get(user_id_int)
+        if not user:
+            app.logger.warning(
+                "Paddle webhook: unknown user_id %s", user_id_int
+            )
+            return jsonify({"status": "ok", "message": "Unknown user"}), 200
+
+        # --- Idempotency check ---
+        processed_field = getattr(user, 'processed_transactions', '') or ''
+        processed_set = {t for t in processed_field.split(',') if t}
+        if transaction_id in processed_set:
+            return jsonify({"status": "ok", "message": "Already processed"}), 200
+
+        # --- Determine what to grant from the price IDs in the transaction ---
+        items = data.get('items') or []
+        price_ids = set()
+        for item in items:
+            price = item.get('price') or {}
+            pid = price.get('id')
+            if pid:
+                price_ids.add(pid)
+
+        granted = []
+        if PADDLE_CREDITS_PRICE_ID in price_ids:
+            current_credits = getattr(user, 'credits', 0) or 0
+            user.credits = current_credits + PADDLE_CREDITS_PER_PACK
+            granted.append(f"+{PADDLE_CREDITS_PER_PACK} credits")
+
+        if PADDLE_PRO_PRICE_ID in price_ids:
+            user.is_pro = True
+            granted.append("Pro unlocked")
+
+        if not granted:
+            # Transaction was for something we don't recognise. Don't mark
+            # as processed so a config change could later re-run this.
+            app.logger.warning(
+                "Paddle webhook: no matching price IDs in %s (got %s)",
+                transaction_id, price_ids,
+            )
+            return jsonify({"status": "ok", "message": "No matching product"}), 200
+
+        # --- Mark processed and commit ---
+        processed_set.add(transaction_id)
+        user.processed_transactions = ','.join(processed_set)
+
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            app.logger.exception("Paddle webhook commit failed: %s", e)
+            # Return 500 so Paddle retries — the transaction wasn't applied.
+            return jsonify({"status": "error", "message": "DB error"}), 500
+
+        app.logger.info(
+            "Paddle webhook: fulfilled transaction %s for user %s (%s)",
+            transaction_id, user_id_int, ", ".join(granted),
+        )
+        return jsonify({"status": "ok"}), 200
