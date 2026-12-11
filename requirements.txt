@@ -25,3 +25,4 @@ Pillow
 # Security & Utilities
 PyJWT
 python-dotenv
+reportlab
