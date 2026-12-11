@@ -12,6 +12,43 @@ from werkzeug.security import generate_password_hash, check_password_hash
 import AI_API
 from AI_API import generate_adaptive_exam, update_relevance_map
 from models import Course, Users
+import threading
+import uuid
+# after EXAM_SESSIONS = {}
+HOMEWORK_SESSIONS = {}   # session_id -> session dict
+HOMEWORK_LOCKS = {}      # session_id -> threading.Lock
+
+
+def _homework_solve_worker(session_id, question_ids):
+    session = HOMEWORK_SESSIONS.get(session_id)
+    if not session:
+        return
+    session['state'] = 'solving'
+
+    for qid in question_ids:
+        q = next((x for x in session['questions'] if x['id'] == qid), None)
+        if not q:
+            continue
+        q['status'] = 'solving'
+        try:
+            result = AI_API.solve_homework_question(q['text'], session.get('course'))
+            q['ai_answer'] = {
+                'text': result.get('answer', ''),
+                'confidence': result.get('confidence', 'medium'),
+                'notes': result.get('notes'),
+                'sources': result.get('sources', []),
+            }
+            q['status'] = 'done'
+            q['error'] = None
+        except Exception as e:
+            q['status'] = 'failed'
+            q['error'] = str(e)
+
+    # If nothing left pending or solving, session is done
+    if not any(q['status'] in ('pending', 'solving') for q in session['questions']):
+        session['state'] = 'done'
+    else:
+        session['state'] = 'partial'
 
 EXAM_SESSIONS = {}
 
@@ -100,6 +137,195 @@ def _verify_paddle_signature(raw_body_bytes, signature_header, secret):
 
 
 def register_routes(app, db):
+
+        # =========================================================================
+    # HOMEWORK MODE
+    # =========================================================================
+    @app.route('/homework/extract', methods=['POST'])
+    @token_required
+    def homework_extract(user_id):
+        if 'files' not in request.files:
+            return jsonify({"status": "error", "message": "No files provided"}), 400
+
+        course = (request.form.get('course') or '').strip()
+        files = request.files.getlist('files')
+        if not files:
+            return jsonify({"status": "error", "message": "No files provided"}), 400
+
+        all_data = []
+        tmp_prefix = f"hw_{user_id}_{uuid.uuid4().hex[:8]}"
+
+        try:
+            for file in files:
+                if not file.filename:
+                    continue
+                if file.filename.lower().endswith('.pdf'):
+                    all_data.extend(AI_API.process_pdf_and_save_images(file, tmp_prefix))
+                elif file.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                    img_path = os.path.join(IMAGE_STORAGE_DIR, f"{tmp_prefix}_{file.filename}")
+                    file.save(img_path)
+                    all_data.append({'type': 'image', 'content': img_path})
+
+            if not all_data:
+                return jsonify({"status": "error", "message": "No readable content found"}), 400
+
+            extracted = AI_API.extract_homework_questions(all_data)
+            raw_questions = extracted.get('questions', [])
+            if not raw_questions:
+                return jsonify({"status": "error", "message": "No questions found in the upload"}), 400
+
+            session_id = str(uuid.uuid4())
+            questions = []
+            for i, q in enumerate(raw_questions):
+                questions.append({
+                    'id': f"q{i+1}",
+                    'text': (q.get('text') or '').strip(),
+                    'type': q.get('type', 'short'),
+                    'options': q.get('options'),
+                    'hint': q.get('hint'),
+                    'ai_answer': None,
+                    'evaluation': None,
+                    'user_answer': None,
+                    'status': 'pending',
+                    'error': None,
+                })
+
+            HOMEWORK_SESSIONS[session_id] = {
+                'id': session_id,
+                'user_id': user_id,
+                'course': course,
+                'questions': questions,
+                'state': 'extracted',
+                'created_at': datetime.datetime.utcnow().isoformat(),
+            }
+
+            return jsonify({
+                'status': 'success',
+                'session_id': session_id,
+                'course': course,
+                'questions': questions,
+            }), 200
+
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"Extraction failed: {str(e)}"}), 500
+        finally:
+            # Cleanup temp images — questions are text only from this point
+            if os.path.exists(IMAGE_STORAGE_DIR):
+                for f in os.listdir(IMAGE_STORAGE_DIR):
+                    if f.startswith(tmp_prefix):
+                        try:
+                            os.remove(os.path.join(IMAGE_STORAGE_DIR, f))
+                        except Exception:
+                            pass
+
+    @app.route('/homework/solve', methods=['POST'])
+    @token_required
+    def homework_solve(user_id):
+        data = request.get_json(force=True)
+        session_id = data.get('session_id')
+        question_ids = data.get('question_ids') or []
+
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+
+        if session.get('state') == 'solving':
+            return jsonify({"status": "error", "message": "Already solving"}), 409
+
+        if not question_ids:
+            question_ids = [q['id'] for q in session['questions'] if q['status'] == 'pending']
+
+        if not question_ids:
+            session['state'] = 'done'
+            return jsonify({"status": "noop"}), 200
+
+        threading.Thread(
+            target=_homework_solve_worker,
+            args=(session_id, question_ids),
+            daemon=True,
+        ).start()
+        return jsonify({"status": "started", "session_id": session_id}), 202
+
+    @app.route('/homework/session/<session_id>/status', methods=['GET'])
+    @token_required
+    def homework_status(user_id, session_id):
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+
+        qs = session['questions']
+        return jsonify({
+            'state': session['state'],
+            'done': sum(1 for q in qs if q['status'] == 'done'),
+            'failed': sum(1 for q in qs if q['status'] == 'failed'),
+            'solving': sum(1 for q in qs if q['status'] == 'solving'),
+            'pending': sum(1 for q in qs if q['status'] == 'pending'),
+            'total': len(qs),
+        }), 200
+
+    @app.route('/homework/session/<session_id>', methods=['GET'])
+    @token_required
+    def homework_get_session(user_id, session_id):
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+        return jsonify(session), 200
+
+    @app.route('/homework/evaluate', methods=['POST'])
+    @token_required
+    def homework_evaluate(user_id):
+        data = request.get_json(force=True)
+        session_id = data.get('session_id')
+        question_id = data.get('question_id')
+        user_answer = (data.get('user_answer') or '').strip()
+        if not user_answer:
+            return jsonify({"status": "error", "message": "Empty answer"}), 400
+
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+
+        q = next((x for x in session['questions'] if x['id'] == question_id), None)
+        if not q:
+            return jsonify({"status": "error", "message": "Question not found"}), 404
+
+        try:
+            reference = (q.get('ai_answer') or {}).get('text', '')
+            evaluation = AI_API.evaluate_homework_answer(q['text'], reference, user_answer)
+            q['user_answer'] = user_answer
+            q['evaluation'] = evaluation
+            return jsonify({'status': 'success', 'evaluation': evaluation}), 200
+        except Exception as e:
+            return jsonify({"status": "error", "message": str(e)}), 500
+
+    @app.route('/homework/session/<session_id>/pdf', methods=['GET'])
+    @token_required
+    def homework_pdf(user_id, session_id):
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+        try:
+            pdf_bytes = AI_API.generate_homework_pdf_bytes(session)
+            from io import BytesIO
+            return send_file(
+                BytesIO(pdf_bytes),
+                mimetype='application/pdf',
+                as_attachment=False,   # let the client render inline
+                download_name=f"homework_{session_id[:8]}.pdf",
+            )
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"PDF failed: {str(e)}"}), 500
+
+    @app.route('/homework/session/<session_id>', methods=['DELETE'])
+    @token_required
+    def homework_delete(user_id, session_id):
+        session = HOMEWORK_SESSIONS.get(session_id)
+        if not session or session['user_id'] != user_id:
+            return jsonify({"status": "error", "message": "Session not found"}), 404
+        del HOMEWORK_SESSIONS[session_id]
+        HOMEWORK_LOCKS.pop(session_id, None)
+        return jsonify({"status": 'success'}), 200
+    
     @app.route('/people', methods=['GET', 'POST'])
     def index():
         return 'peeps'
