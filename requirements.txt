@@ -6,7 +6,7 @@ Flask-Login
 Flask-CORS
 Werkzeug
 gunicorn
-psycopg2-binary
+psycopg[binary]>=3.2
 
 # AI & Language Models
 google-generativeai
