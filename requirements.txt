@@ -9,7 +9,6 @@ gunicorn
 psycopg[binary]>=3.2
 
 # AI & Language Models
-google-generativeai
 google-genai
 
 # Data Science & Machine Learning
