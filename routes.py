@@ -86,6 +86,11 @@ def _homework_solve_worker(session_id, question_ids):
                     "notes": result.get("notes"),
                     "sources": result.get("sources", []),
                 }
+                # --- usage accumulation (review #21) ---
+                session["usage"] = AI_API.add_usage(
+                    session.get("usage", {}),
+                    result.get("usage", {}),
+                )
                 q["status"] = "done"
                 q["error"] = None
             except Exception as e:
@@ -231,6 +236,8 @@ def register_routes(app, db):
                     "state": "extracted",
                     "created_at": datetime.datetime.utcnow().isoformat(),
                     "_created_ts": time.time(),
+                    # --- seed usage from the extraction call (review #21) ---
+                    "usage": extracted.get("usage", {}),
                 }
                 HOMEWORK_LOCKS[session_id] = threading.Lock()
 
@@ -354,6 +361,11 @@ def register_routes(app, db):
             )
             q["user_answer"] = user_answer
             q["evaluation"] = evaluation
+            # --- accumulate evaluation usage (review #21) ---
+            session["usage"] = AI_API.add_usage(
+                session.get("usage", {}),
+                evaluation.get("usage", {}),
+            )
             return jsonify({"status": "success", "evaluation": evaluation}), 200
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500
